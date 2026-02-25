@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>KRYM-TREK: Туристический Навигатор</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+    <style>
+        body, html { margin: 0; padding: 0; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        #map { height: 100%; width: 100%; background: #f0f0f0; }
+        
+        /* Панель управления */
+        .controls {
+            position: absolute;
+            bottom: 30px;
+            right: 20px;
+            z-index: 1000;
+            display: flex;
+            flex-direction: column;
+            gap: 15px;
+        }
+
+        .btn {
+            width: 56px;
+            height: 56px;
+            border-radius: 50%;
+            background: #fff;
+            border: none;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.2);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 20px;
+            color: #2c3e50;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        .btn:active { transform: scale(0.9); }
+        .btn.active { background: #2ecc71; color: white; }
+        .btn.sos { background: #e74c3c; color: white; }
+
+        /* Инфо-панель сверху */
+        .info-panel {
+            position: absolute;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 1000;
+            background: rgba(255,255,255,0.9);
+            padding: 10px 20px;
+            border-radius: 30px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+            display: flex;
+            gap: 15px;
+            font-size: 14px;
+            font-weight: bold;
+            backdrop-filter: blur(5px);
+        }
+
+        .stat { display: flex; align-items: center; gap: 5px; }
+        .stat i { color: #3498db; }
+
+        /* Кастомный маркер пользователя */
+        .user-marker {
+            width: 20px;
+            height: 20px;
+            background: #3498db;
+            border: 3px solid white;
+            border-radius: 50%;
+            box-shadow: 0 0 10px rgba(52, 152, 219, 0.5);
+        }
+        .pulse {
+            position: absolute;
+            width: 40px;
+            height: 40px;
+            background: rgba(52, 152, 219, 0.3);
+            border-radius: 50%;
+            top: -10px;
+            left: -10px;
+            animation: pulse 2s infinite;
+        }
+        @keyframes pulse {
+            0% { transform: scale(0.5); opacity: 1; }
+            100% { transform: scale(2); opacity: 0; }
+        }
+    </style>
+</head>
+<body>
+    <div id="map"></div>
+
+    <div class="info-panel">
+        <div class="stat"><i class="fas fa-walking"></i> <span id="dist">0.0</span> км</div>
+        <div class="stat"><i class="fas fa-mountain"></i> <span id="alt">---</span> м</div>
+        <div class="stat"><i class="fas fa-tachometer-alt"></i> <span id="speed">0</span> км/ч</div>
+    </div>
+
+    <div class="controls">
+        <button class="btn sos" onclick="triggerSOS()"><i class="fas fa-phone-alt"></i></button>
+        <button class="btn" id="trackBtn" onclick="toggleTracking()"><i class="fas fa-location-arrow"></i></button>
+        <button class="btn" id="recordBtn" onclick="toggleRecording()"><i class="fas fa-circle"></i></button>
+    </div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        // 1. Инициализация карты с топографическим слоем (OpenTopoMap)
+        // Этот слой содержит горизонтали высот и лесные тропы
+        const topoLayer = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {
+            maxZoom: 17,
+            attribution: 'Map data: &copy; OpenStreetMap contributors, SRTM | Style: &copy; OpenTopoMap'
+        });
+
+        const satelliteLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+            attribution: 'Tiles &copy; Esri'
+        });
+
+        const map = L.map('map', {
+            center: [44.7236, 34.4067],
+            zoom: 11,
+            layers: [topoLayer],
+            zoomControl: false
+        });
+
+        L.control.layers({ "Топографическая": topoLayer, "Спутник": satelliteLayer }).addTo(map);
+
+        // 2. Переменные для трекинга
+        let watchId = null;
+        let isRecording = false;
+        let path = [];
+        let polyline = L.polyline([], {color: '#e74c3c', weight: 4}).addTo(map);
+        let userMarker = null;
+        let totalDistance = 0;
+
+        // 3. Функция отслеживания
+        function toggleTracking() {
+            const btn = document.getElementById('trackBtn');
+            if (watchId) {
+                navigator.geolocation.clearWatch(watchId);
+                watchId = null;
+                btn.classList.remove('active');
+            } else {
+                watchId = navigator.geolocation.watchPosition(updatePosition, handleError, {
+                    enableHighAccuracy: true,
+                    maximumAge: 1000
+                });
+                btn.classList.add('active');
+            }
+        }
+
+        function updatePosition(pos) {
+            const { latitude, longitude, altitude, speed, accuracy } = pos.coords;
+            const latlng = [latitude, longitude];
+
+            // Обновление маркера
+            if (!userMarker) {
+                const icon = L.divIcon({
+                    className: 'user-marker-container',
+                    html: '<div class="pulse"></div><div class="user-marker"></div>',
+                    iconSize: [20, 20]
+                });
+                userMarker = L.marker(latlng, {icon: icon}).addTo(map);
+            } else {
+                userMarker.setLatLng(latlng);
+            }
+
+            map.setView(latlng, 15);
+
+            // Обновление инфо-панели
+            if (altitude) document.getElementById('alt').innerText = Math.round(altitude);
+            if (speed) document.getElementById('speed').innerText = (speed * 3.6).toFixed(1);
+
+            // Запись трека
+            if (isRecording) {
+                if (path.length > 0) {
+                    const lastPoint = L.latLng(path[path.length - 1]);
+                    const dist = lastPoint.distanceTo(L.latLng(latlng));
+                    if (dist > 5) { // Записываем точку только если прошли больше 5 метров
+                        totalDistance += dist;
+                        path.push(latlng);
+                        polyline.setLatLngs(path);
+                        document.getElementById('dist').innerText = (totalDistance / 1000).toFixed(2);
+                    }
+                } else {
+                    path.push(latlng);
+                }
+            }
+        }
+
+        function toggleRecording() {
+            const btn = document.getElementById('recordBtn');
+            isRecording = !isRecording;
+            if (isRecording) {
+                btn.classList.add('active');
+                btn.innerHTML = '<i class="fas fa-stop"></i>';
+                path = [];
+                totalDistance = 0;
+                polyline.setLatLngs([]);
+            } else {
+                btn.classList.remove('active');
+                btn.innerHTML = '<i class="fas fa-circle"></i>';
+                if (path.length > 1) {
+                    alert("Трек сохранен! Пройдено: " + (totalDistance / 1000).toFixed(2) + " км");
+                }
+            }
+        }
+
+        function handleError(err) {
+            console.warn('ERROR(' + err.code + '): ' + err.message);
+        }
+
+        function triggerSOS() {
+            if(confirm("ВНИМАНИЕ! Вызвать экстренные службы (112)?")) {
+                window.location.href = "tel:112";
+            }
+        }
+
+        // 4. Добавление точек интереса (пример базы данных)
+        const poi = [
+            { name: "Кемпинг 'Поляна'", coords: [44.7583, 34.4133], type: "camp" },
+            { name: "Источник 'Святой'", coords: [44.7450, 34.3950], type: "water" }
+        ];
+
+        poi.forEach(p => {
+            const icon = p.type === 'camp' ? 'campground' : 'tint';
+            L.marker(p.coords).addTo(map)
+                .bindPopup(`<b>${p.name}</b><br>${p.type === 'camp' ? 'Место для палатки' : 'Питьевая вода'}`)
+                .setIcon(L.divIcon({
+                    className: 'poi-icon',
+                    html: `<i class="fas fa-${icon}" style="color: ${p.type === 'camp' ? '#27ae60' : '#3498db'}; font-size: 18px;"></i>`,
+                    iconSize: [20, 20]
+                }));
+        });
+    </script>
+</body>
+</html>
